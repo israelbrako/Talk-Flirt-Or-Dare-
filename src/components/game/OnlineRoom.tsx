@@ -173,6 +173,8 @@ function WaitingRoom({
   onGuestJoined: (guestName: string) => void;
 }) {
   const [copied, setCopied] = useState(false);
+  const callbackRef = useRef(onGuestJoined);
+  useEffect(() => { callbackRef.current = onGuestJoined; }, [onGuestJoined]);
 
   const copy = () => {
     navigator.clipboard.writeText(roomCode).then(() => {
@@ -182,7 +184,17 @@ function WaitingRoom({
   };
 
   useEffect(() => {
-    // Subscribe to realtime changes on this room row
+    let gone = false;
+
+    const check = async () => {
+      const r = await fetchRoom(roomCode);
+      if (!gone && r?.guest_name) {
+        gone = true;
+        callbackRef.current(r.guest_name);
+      }
+    };
+
+    // Realtime subscription
     const channel = supabase
       .channel(`room-wait-${roomCode}`)
       .on(
@@ -190,18 +202,24 @@ function WaitingRoom({
         { event: "UPDATE", schema: "public", table: "rooms", filter: `code=eq.${roomCode}` },
         (payload) => {
           const row = payload.new as RoomRow;
-          if (row.guest_name) onGuestJoined(row.guest_name);
+          if (!gone && row.guest_name) {
+            gone = true;
+            callbackRef.current(row.guest_name);
+          }
         }
       )
       .subscribe();
 
-    // Also poll once immediately in case guest joined before subscription started
-    fetchRoom(roomCode).then((r) => {
-      if (r?.guest_name) onGuestJoined(r.guest_name);
-    });
+    // Polling fallback every 2 s in case Realtime is not enabled
+    check();
+    const interval = setInterval(check, 2000);
 
-    return () => { supabase.removeChannel(channel); };
-  }, [roomCode, onGuestJoined]);
+    return () => {
+      gone = true;
+      clearInterval(interval);
+      supabase.removeChannel(channel);
+    };
+  }, [roomCode]);
 
   return (
     <div className="flex min-h-dvh flex-col items-center justify-center gap-6 px-6 text-center">
@@ -269,18 +287,45 @@ function OnlineModeSelect({ onPick }: { onPick: (m: GameMode) => void }) {
 // ── Guest waiting for host to pick mode ──────────────────────────────────────
 
 function GuestWaitingForMode({ roomCode, onRoomUpdate }: { roomCode: string; onRoomUpdate: (r: RoomRow) => void }) {
+  const callbackRef = useRef(onRoomUpdate);
+  useEffect(() => { callbackRef.current = onRoomUpdate; }, [onRoomUpdate]);
+
   useEffect(() => {
+    let gone = false;
+
+    const check = async () => {
+      const r = await fetchRoom(roomCode);
+      if (!gone && r?.mode) {
+        gone = true;
+        callbackRef.current(r);
+      }
+    };
+
     const channel = supabase
       .channel(`room-mode-${roomCode}`)
       .on(
         "postgres_changes",
         { event: "UPDATE", schema: "public", table: "rooms", filter: `code=eq.${roomCode}` },
-        (payload) => { onRoomUpdate(payload.new as RoomRow); }
+        (payload) => {
+          const row = payload.new as RoomRow;
+          if (!gone && row.mode) {
+            gone = true;
+            callbackRef.current(row);
+          }
+        }
       )
       .subscribe();
-    fetchRoom(roomCode).then((r) => { if (r) onRoomUpdate(r); });
-    return () => { supabase.removeChannel(channel); };
-  }, [roomCode, onRoomUpdate]);
+
+    // Polling fallback every 2 s
+    check();
+    const interval = setInterval(check, 2000);
+
+    return () => {
+      gone = true;
+      clearInterval(interval);
+      supabase.removeChannel(channel);
+    };
+  }, [roomCode]);
 
   return (
     <div className="flex min-h-dvh flex-col items-center justify-center gap-6 px-6 text-center">
@@ -312,7 +357,7 @@ function ActiveRoom({
   const [prevChatLen, setPrevChatLen] = useState(initialRoom.chat.length);
   const chatEndRef = useRef<HTMLDivElement>(null);
 
-  // ── Realtime subscription ─────────────────────────────────────────────────
+  // ── Realtime + polling sync ───────────────────────────────────────────────
   useEffect(() => {
     const channel = supabase
       .channel(`room-play-${room.code}`)
@@ -322,7 +367,17 @@ function ActiveRoom({
         (payload) => { setRoom(payload.new as RoomRow); }
       )
       .subscribe();
-    return () => { supabase.removeChannel(channel); };
+
+    // Polling fallback every 2 s
+    const interval = setInterval(async () => {
+      const r = await fetchRoom(room.code);
+      if (r) setRoom(r);
+    }, 2000);
+
+    return () => {
+      clearInterval(interval);
+      supabase.removeChannel(channel);
+    };
   }, [room.code]);
 
   // Auto-scroll chat
