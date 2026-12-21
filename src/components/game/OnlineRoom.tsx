@@ -1,22 +1,20 @@
 /**
- * OnlineRoom — 2-player online game backed by Supabase Realtime.
- *
- * Room state lives in the `rooms` table. Both players subscribe to
- * the same row via Supabase Realtime postgres_changes — any update
- * one player makes is pushed to the other within ~100 ms, across any
- * two devices anywhere in the world.
+ * OnlineRoom — Supabase-backed 2-player game.
+ * - Back arrow in chat goes to game view, NOT leave room
+ * - Sent / Seen receipts on messages
+ * - Online / Offline presence indicators
  */
-
 import { useEffect, useRef, useState, useCallback } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { ArrowLeft, Send, Shuffle, Copy, Check } from "lucide-react";
 import { supabase } from "@/lib/supabase";
-import type { RoomRow } from "@/lib/supabase";
+import type { RoomRow, ChatMessage } from "@/lib/supabase";
 import { shuffle, CARD_MAP, CATEGORY_LABEL } from "@/game/engine";
 import { CARDS } from "@/data/cards";
 import type { GameMode } from "@/game/types";
 
-// ── Helpers ──────────────────────────────────────────────────────────────────
+const PRESENCE_INTERVAL = 8000;
+const OFFLINE_THRESHOLD = 20000;
 
 function genCode(): string {
   const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -24,19 +22,14 @@ function genCode(): string {
 }
 
 function eligibleOnlineIds(mode: GameMode, used: Set<string>): string[] {
-  return CARDS.filter((c) => {
-    if (c.category === "intense") return false;
-    if (mode === "mix") return true;
-    return c.category === mode;
-  }).filter((c) => !used.has(c.id)).map((c) => c.id);
+  return CARDS
+    .filter((c) => c.category !== "intense" && (mode === "mix" || c.category === mode))
+    .filter((c) => !used.has(c.id))
+    .map((c) => c.id);
 }
 
 async function fetchRoom(code: string): Promise<RoomRow | null> {
-  const { data, error } = await supabase
-    .from("rooms")
-    .select("*")
-    .eq("code", code)
-    .single();
+  const { data, error } = await supabase.from("rooms").select("*").eq("code", code).single();
   if (error || !data) return null;
   return data as RoomRow;
 }
@@ -45,38 +38,40 @@ async function updateRoom(code: string, patch: Partial<RoomRow>): Promise<RoomRo
   const { data, error } = await supabase
     .from("rooms")
     .update({ ...patch, updated_at: new Date().toISOString() })
-    .eq("code", code)
-    .select()
-    .single();
+    .eq("code", code).select().single();
   if (error || !data) return null;
   return data as RoomRow;
 }
 
-// ── Types ─────────────────────────────────────────────────────────────────────
+function isOnline(ts: number | null | undefined): boolean {
+  if (!ts) return false;
+  return Date.now() - ts < OFFLINE_THRESHOLD;
+}
+
+function PresenceDot({ online }: { online: boolean }) {
+  return (
+    <span className={`inline-block h-2 w-2 rounded-full flex-shrink-0 ${online ? "bg-green-400" : "bg-muted-foreground/40"}`} />
+  );
+}
 
 type RoomPhase = "lobby" | "waiting" | "mode-select" | "playing";
 
 const ONLINE_MODES: { mode: GameMode; title: string; sub: string }[] = [
-  { mode: "talk", title: "TALK", sub: "Get to know each other." },
-  { mode: "flirt", title: "FLIRT", sub: "Feel the chemistry." },
-  { mode: "dare", title: "DARE", sub: "Take the challenge." },
-  { mode: "mix", title: "MIX IT UP", sub: "Anything could happen." },
+  { mode: "talk",  title: "TALK",      sub: "Get to know each other." },
+  { mode: "flirt", title: "FLIRT",     sub: "Feel the chemistry."     },
+  { mode: "dare",  title: "DARE",      sub: "Take the challenge."     },
+  { mode: "mix",   title: "MIX IT UP", sub: "Anything could happen."  },
 ];
 
 // ── Lobby ─────────────────────────────────────────────────────────────────────
-
-function Lobby({
-  onCreateRoom,
-  onJoinRoom,
-  onBack,
-}: {
+function Lobby({ onCreateRoom, onJoinRoom, onBack }: {
   onCreateRoom: (name: string) => void;
   onJoinRoom: (code: string, name: string) => void;
   onBack: () => void;
 }) {
-  const [tab, setTab] = useState<"create" | "join">("create");
-  const [name, setName] = useState("");
-  const [code, setCode] = useState("");
+  const [tab, setTab]     = useState<"create" | "join">("create");
+  const [name, setName]   = useState("");
+  const [code, setCode]   = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
 
@@ -89,12 +84,8 @@ function Lobby({
   const handleJoin = async (e: React.FormEvent) => {
     e.preventDefault();
     const c = code.trim().toUpperCase();
-    if (!name.trim() || c.length !== 6) {
-      setError("Enter your name and a valid 6-character code.");
-      return;
-    }
-    setLoading(true);
-    setError("");
+    if (!name.trim() || c.length !== 6) { setError("Enter your name and a valid 6-character code."); return; }
+    setLoading(true); setError("");
     const room = await fetchRoom(c);
     setLoading(false);
     if (!room) { setError("Room not found. Check the code and try again."); return; }
@@ -104,28 +95,19 @@ function Lobby({
 
   return (
     <div className="mx-auto flex min-h-dvh max-w-md flex-col px-5 py-6">
-      <button className="icon-btn" onClick={onBack} aria-label="Back">
-        <ArrowLeft className="h-5 w-5" />
-      </button>
+      <button className="icon-btn" onClick={onBack} aria-label="Back"><ArrowLeft className="h-5 w-5" /></button>
       <div className="mt-8 text-center">
         <h1 className="font-display text-5xl">PLAY <span className="text-brand">ONLINE</span></h1>
         <p className="mt-2 text-sm text-muted-foreground">Two players · Talk, Flirt & Dare</p>
       </div>
-
       <div className="mt-8 flex rounded-2xl border border-border overflow-hidden">
         {(["create", "join"] as const).map((t) => (
-          <button
-            key={t}
-            onClick={() => setTab(t)}
-            className={`flex-1 py-3 font-display text-sm tracking-widest transition-colors ${
-              tab === t ? "bg-brand text-white" : "bg-transparent text-muted-foreground hover:text-foreground"
-            }`}
-          >
+          <button key={t} onClick={() => setTab(t)}
+            className={`flex-1 py-3 font-display text-sm tracking-widest transition-colors ${tab === t ? "bg-brand text-white" : "bg-transparent text-muted-foreground hover:text-foreground"}`}>
             {t === "create" ? "CREATE ROOM" : "JOIN ROOM"}
           </button>
         ))}
       </div>
-
       {tab === "create" && (
         <form className="mt-8 flex flex-1 flex-col gap-4" onSubmit={handleCreate}>
           <label className="block">
@@ -136,7 +118,6 @@ function Lobby({
           <button type="submit" className="btn-hero mt-4" disabled={!name.trim()}>CREATE ROOM</button>
         </form>
       )}
-
       {tab === "join" && (
         <form className="mt-8 flex flex-1 flex-col gap-4" onSubmit={handleJoin}>
           <label className="block">
@@ -150,9 +131,7 @@ function Lobby({
               className="w-full rounded-2xl border border-input bg-foreground/5 px-5 py-4 text-lg font-display tracking-widest outline-none focus:border-brand" />
           </label>
           {error && <p className="text-sm text-brand">{error}</p>}
-          <button type="submit" className="btn-hero mt-4" disabled={loading}>
-            {loading ? "CHECKING…" : "JOIN ROOM"}
-          </button>
+          <button type="submit" className="btn-hero mt-4" disabled={loading}>{loading ? "CHECKING…" : "JOIN ROOM"}</button>
         </form>
       )}
     </div>
@@ -160,70 +139,31 @@ function Lobby({
 }
 
 // ── Waiting room ──────────────────────────────────────────────────────────────
-
-function WaitingRoom({
-  roomCode,
-  hostName,
-  onBack,
-  onGuestJoined,
-}: {
-  roomCode: string;
-  hostName: string;
-  onBack: () => void;
-  onGuestJoined: (guestName: string) => void;
+function WaitingRoom({ roomCode, hostName, onBack, onGuestJoined }: {
+  roomCode: string; hostName: string; onBack: () => void; onGuestJoined: (g: string) => void;
 }) {
   const [copied, setCopied] = useState(false);
-  const callbackRef = useRef(onGuestJoined);
-  useEffect(() => { callbackRef.current = onGuestJoined; }, [onGuestJoined]);
-
-  const copy = () => {
-    navigator.clipboard.writeText(roomCode).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    });
-  };
+  const cbRef = useRef(onGuestJoined);
+  useEffect(() => { cbRef.current = onGuestJoined; }, [onGuestJoined]);
 
   useEffect(() => {
     let gone = false;
-
     const check = async () => {
       const r = await fetchRoom(roomCode);
-      if (!gone && r?.guest_name) {
-        gone = true;
-        callbackRef.current(r.guest_name);
-      }
+      if (!gone && r?.guest_name) { gone = true; cbRef.current(r.guest_name); }
     };
-
-    // Realtime subscription
-    const channel = supabase
-      .channel(`room-wait-${roomCode}`)
-      .on(
-        "postgres_changes",
-        { event: "UPDATE", schema: "public", table: "rooms", filter: `code=eq.${roomCode}` },
-        (payload) => {
-          const row = payload.new as RoomRow;
-          if (!gone && row.guest_name) {
-            gone = true;
-            callbackRef.current(row.guest_name);
-          }
-        }
-      )
+    const ch = supabase.channel("wait-" + roomCode)
+      .on("postgres_changes", { event: "UPDATE", schema: "public", table: "rooms", filter: "code=eq." + roomCode },
+        (p) => { const r = p.new as RoomRow; if (!gone && r.guest_name) { gone = true; cbRef.current(r.guest_name); } })
       .subscribe();
-
-    // Polling fallback every 2 s in case Realtime is not enabled
     check();
-    const interval = setInterval(check, 2000);
-
-    return () => {
-      gone = true;
-      clearInterval(interval);
-      supabase.removeChannel(channel);
-    };
+    const iv = setInterval(check, 2000);
+    return () => { gone = true; clearInterval(iv); supabase.removeChannel(ch); };
   }, [roomCode]);
 
   return (
     <div className="flex min-h-dvh flex-col items-center justify-center gap-6 px-6 text-center">
-      <button className="icon-btn self-start absolute top-6 left-5" onClick={onBack} aria-label="Back">
+      <button className="icon-btn absolute top-6 left-5" onClick={onBack} aria-label="Back">
         <ArrowLeft className="h-5 w-5" />
       </button>
       <div className="relative h-16 w-16">
@@ -233,7 +173,7 @@ function WaitingRoom({
         <h2 className="font-display text-3xl">WAITING FOR PLAYER 2</h2>
         <p className="mt-2 text-sm text-muted-foreground">Share this code with your partner</p>
       </div>
-      <button onClick={copy}
+      <button onClick={() => { navigator.clipboard.writeText(roomCode).then(() => { setCopied(true); setTimeout(() => setCopied(false), 2000); }); }}
         className="glass flex items-center gap-3 rounded-2xl px-8 py-5 transition-colors hover:bg-foreground/10">
         <span className="font-display text-5xl tracking-[0.2em] text-brand">{roomCode}</span>
         {copied ? <Check className="h-5 w-5 text-green-400" /> : <Copy className="h-5 w-5 text-muted-foreground" />}
@@ -241,15 +181,12 @@ function WaitingRoom({
       <p className="max-w-xs text-xs text-muted-foreground">
         Your partner opens the app, taps <strong className="text-foreground">Play Online → Join Room</strong>, and enters this code.
       </p>
-      <p className="text-sm text-muted-foreground">
-        Waiting as <span className="text-foreground font-semibold">{hostName}</span>…
-      </p>
+      <p className="text-sm text-muted-foreground">Waiting as <span className="text-foreground font-semibold">{hostName}</span>…</p>
     </div>
   );
 }
 
-// ── Mode select (host only) ───────────────────────────────────────────────────
-
+// ── Mode select ───────────────────────────────────────────────────────────────
 function OnlineModeSelect({ onPick }: { onPick: (m: GameMode) => void }) {
   return (
     <div className="mx-auto flex min-h-dvh max-w-5xl flex-col px-5 py-6">
@@ -259,23 +196,15 @@ function OnlineModeSelect({ onPick }: { onPick: (m: GameMode) => void }) {
       <div className="mt-10 grid grid-cols-2 gap-4 sm:gap-6 lg:grid-cols-4">
         {ONLINE_MODES.map((m, i) => (
           <motion.button key={m.mode} onClick={() => onPick(m.mode)}
-            initial={{ opacity: 0, y: 30, rotate: (i - 1.5) * 3 }}
-            animate={{ opacity: 1, y: 0, rotate: 0 }}
+            initial={{ opacity: 0, y: 30, rotate: (i - 1.5) * 3 }} animate={{ opacity: 1, y: 0, rotate: 0 }}
             transition={{ delay: i * 0.08, type: "spring", damping: 18 }}
-            whileHover={{ y: -8, rotate: i % 2 ? 1.5 : -1.5 }}
-            whileTap={{ scale: 0.97 }}
-            className={`playing-card grain text-left ${
-              m.mode === "flirt" ? "card-back-flirt" : m.mode === "mix" ? "card-back-mix" : "card-back"
-            }`}>
+            whileHover={{ y: -8, rotate: i % 2 ? 1.5 : -1.5 }} whileTap={{ scale: 0.97 }}
+            className={`playing-card grain text-left ${m.mode === "flirt" ? "card-back-flirt" : m.mode === "mix" ? "card-back-mix" : "card-back"}`}>
             <div className="flex h-full flex-col items-center justify-center gap-[6%] p-[8%] text-center">
               <div className={`font-display leading-none ${m.mode === "flirt" ? "text-primary-foreground" : "text-brand"}`}
-                style={{ fontSize: m.mode === "mix" ? "15cqw" : "20cqw" }}>
-                {m.title}
-              </div>
+                style={{ fontSize: m.mode === "mix" ? "15cqw" : "20cqw" }}>{m.title}</div>
               <div className={`font-medium ${m.mode === "flirt" ? "text-primary-foreground/90" : "text-foreground/80"}`}
-                style={{ fontSize: "6.5cqw" }}>
-                {m.sub}
-              </div>
+                style={{ fontSize: "6.5cqw" }}>{m.sub}</div>
             </div>
           </motion.button>
         ))}
@@ -284,54 +213,24 @@ function OnlineModeSelect({ onPick }: { onPick: (m: GameMode) => void }) {
   );
 }
 
-// ── Guest waiting for host to pick mode ──────────────────────────────────────
-
+// ── Guest waiting for mode ────────────────────────────────────────────────────
 function GuestWaitingForMode({ roomCode, onRoomUpdate }: { roomCode: string; onRoomUpdate: (r: RoomRow) => void }) {
-  const callbackRef = useRef(onRoomUpdate);
-  useEffect(() => { callbackRef.current = onRoomUpdate; }, [onRoomUpdate]);
-
+  const cbRef = useRef(onRoomUpdate);
+  useEffect(() => { cbRef.current = onRoomUpdate; }, [onRoomUpdate]);
   useEffect(() => {
     let gone = false;
-
-    const check = async () => {
-      const r = await fetchRoom(roomCode);
-      if (!gone && r?.mode) {
-        gone = true;
-        callbackRef.current(r);
-      }
-    };
-
-    const channel = supabase
-      .channel(`room-mode-${roomCode}`)
-      .on(
-        "postgres_changes",
-        { event: "UPDATE", schema: "public", table: "rooms", filter: `code=eq.${roomCode}` },
-        (payload) => {
-          const row = payload.new as RoomRow;
-          if (!gone && row.mode) {
-            gone = true;
-            callbackRef.current(row);
-          }
-        }
-      )
+    const check = async () => { const r = await fetchRoom(roomCode); if (!gone && r?.mode) { gone = true; cbRef.current(r); } };
+    const ch = supabase.channel("gmode-" + roomCode)
+      .on("postgres_changes", { event: "UPDATE", schema: "public", table: "rooms", filter: "code=eq." + roomCode },
+        (p) => { const r = p.new as RoomRow; if (!gone && r.mode) { gone = true; cbRef.current(r); } })
       .subscribe();
-
-    // Polling fallback every 2 s
     check();
-    const interval = setInterval(check, 2000);
-
-    return () => {
-      gone = true;
-      clearInterval(interval);
-      supabase.removeChannel(channel);
-    };
+    const iv = setInterval(check, 2000);
+    return () => { gone = true; clearInterval(iv); supabase.removeChannel(ch); };
   }, [roomCode]);
-
   return (
     <div className="flex min-h-dvh flex-col items-center justify-center gap-6 px-6 text-center">
-      <div className="relative h-16 w-16">
-        <div className="absolute inset-0 rounded-full border-2 border-brand border-t-transparent animate-spin" />
-      </div>
+      <div className="relative h-16 w-16"><div className="absolute inset-0 rounded-full border-2 border-brand border-t-transparent animate-spin" /></div>
       <h2 className="font-display text-3xl">WAITING FOR HOST</h2>
       <p className="mt-2 text-sm text-muted-foreground">Host is choosing the game mode…</p>
     </div>
@@ -339,56 +238,66 @@ function GuestWaitingForMode({ roomCode, onRoomUpdate }: { roomCode: string; onR
 }
 
 // ── Active game room ──────────────────────────────────────────────────────────
-
-function ActiveRoom({
-  initialRoom,
-  myName,
-  isHost,
-  onLeave,
-}: {
-  initialRoom: RoomRow;
-  myName: string;
-  isHost: boolean;
-  onLeave: () => void;
+function ActiveRoom({ initialRoom, myName, isHost, onLeave }: {
+  initialRoom: RoomRow; myName: string; isHost: boolean; onLeave: () => void;
 }) {
-  const [room, setRoom] = useState<RoomRow>(initialRoom);
+  const [room, setRoom]       = useState<RoomRow>(initialRoom);
   const [chatInput, setChatInput] = useState("");
-  const [view, setView] = useState<"game" | "chat">("game");
-  const [prevChatLen, setPrevChatLen] = useState(initialRoom.chat.length);
-  const chatEndRef = useRef<HTMLDivElement>(null);
+  // "game" | "chat" — back arrow in chat goes back to "game", NOT leaving the room
+  const [view, setView]       = useState<"game" | "chat">("game");
+  const chatEndRef            = useRef<HTMLDivElement>(null);
+  const roomRef               = useRef(room);
+  useEffect(() => { roomRef.current = room; }, [room]);
 
-  // ── Realtime + polling sync ───────────────────────────────────────────────
+  const myRole: "host" | "guest"    = isHost ? "host" : "guest";
+  const otherRole: "host" | "guest" = isHost ? "guest" : "host";
+
+  // ── Realtime + 2-second polling fallback ──────────────────────────────────
   useEffect(() => {
-    const channel = supabase
-      .channel(`room-play-${room.code}`)
-      .on(
-        "postgres_changes",
-        { event: "UPDATE", schema: "public", table: "rooms", filter: `code=eq.${room.code}` },
-        (payload) => { setRoom(payload.new as RoomRow); }
-      )
+    const ch = supabase.channel("play-" + room.code)
+      .on("postgres_changes", { event: "UPDATE", schema: "public", table: "rooms", filter: "code=eq." + room.code },
+        (p) => setRoom(p.new as RoomRow))
       .subscribe();
-
-    // Polling fallback every 2 s
-    const interval = setInterval(async () => {
-      const r = await fetchRoom(room.code);
+    const iv = setInterval(async () => {
+      const r = await fetchRoom(roomRef.current.code);
       if (r) setRoom(r);
     }, 2000);
-
-    return () => {
-      clearInterval(interval);
-      supabase.removeChannel(channel);
-    };
+    return () => { clearInterval(iv); supabase.removeChannel(ch); };
   }, [room.code]);
 
-  // Auto-scroll chat
+  // ── Presence heartbeat ────────────────────────────────────────────────────
   useEffect(() => {
-    if (room.chat.length > prevChatLen) {
-      chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
-      setPrevChatLen(room.chat.length);
-    }
-  }, [room.chat.length, prevChatLen]);
+    const beat = async () => {
+      const cur = roomRef.current;
+      const presence = { host: cur.presence?.host ?? null, guest: cur.presence?.guest ?? null, [myRole]: Date.now() };
+      await updateRoom(cur.code, { presence });
+    };
+    beat();
+    const iv = setInterval(beat, PRESENCE_INTERVAL);
+    return () => {
+      clearInterval(iv);
+      const cur = roomRef.current;
+      updateRoom(cur.code, { presence: { host: cur.presence?.host ?? null, guest: cur.presence?.guest ?? null, [myRole]: null } });
+    };
+  }, [myRole]);
 
-  // ── Actions (host only for game, both for chat) ───────────────────────────
+  // ── Mark messages seen when chat is open ──────────────────────────────────
+  useEffect(() => {
+    if (view !== "chat") return;
+    const unseenIds = room.chat
+      .filter((m) => m.from !== myName && !(room.seen_by ?? []).includes(m.id))
+      .map((m) => m.id);
+    if (unseenIds.length === 0) return;
+    const newSeen = [...new Set([...(room.seen_by ?? []), ...unseenIds])];
+    updateRoom(room.code, { seen_by: newSeen });
+  }, [view, room.chat, room.seen_by, room.code, myName]);
+
+  // ── Auto-scroll chat ──────────────────────────────────────────────────────
+  useEffect(() => {
+    if (view === "chat") chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [room.chat.length, view]);
+
+  // ── Game actions ──────────────────────────────────────────────────────────
   const handleDraw = useCallback(async () => {
     if (!isHost || room.current_card || !room.remaining.length) return;
     const [id, ...rest] = room.remaining as [string, ...string[]];
@@ -405,9 +314,7 @@ function ActiveRoom({
     const nextTurn: 0 | 1 = room.turn === 0 ? 1 : 0;
     await updateRoom(room.code, {
       history: [...room.history, { id: room.current_card, status }],
-      current_card: null,
-      revealed: false,
-      turn: nextTurn,
+      current_card: null, revealed: false, turn: nextTurn,
     });
   }, [isHost, room]);
 
@@ -420,22 +327,42 @@ function ActiveRoom({
     e.preventDefault();
     const text = chatInput.trim();
     if (!text) return;
-    const msg = { id: `${Date.now()}-${Math.random()}`, from: myName, text, ts: Date.now() };
+    const msg: ChatMessage = { id: `${Date.now()}-${Math.random()}`, from: myName, text, ts: Date.now() };
     await updateRoom(room.code, { chat: [...room.chat, msg] });
     setChatInput("");
   }, [chatInput, myName, room]);
 
-  const currentCard = room.current_card ? CARD_MAP.get(room.current_card) : null;
-  const isMyTurn = isHost ? room.turn === 0 : room.turn === 1;
-  const players = [room.host_name, room.guest_name ?? "Waiting…"];
+  // ── Derived ───────────────────────────────────────────────────────────────
+  const currentCard       = room.current_card ? CARD_MAP.get(room.current_card) : null;
+  const isMyTurn          = isHost ? room.turn === 0 : room.turn === 1;
+  const players           = [room.host_name, room.guest_name ?? "Waiting…"];
   const currentPlayerName = players[room.turn];
-  const unread = view === "game" ? room.chat.length : 0;
+  const presence          = room.presence ?? { host: null, guest: null };
+  const otherName         = isHost ? (room.guest_name ?? "Player 2") : room.host_name;
+  const otherOnline       = isOnline(presence[otherRole]);
+  const myOnline          = isOnline(presence[myRole]);
+  const seenBy            = room.seen_by ?? [];
+
+  // Unread count = messages from other person not yet seen
+  const unreadCount = view === "game"
+    ? room.chat.filter((m) => m.from !== myName && !seenBy.includes(m.id)).length
+    : 0;
 
   return (
     <div className="relative flex min-h-dvh flex-col">
-      {/* Header */}
-      <header className="flex items-center justify-between px-4 pt-4 pb-2">
-        <button className="icon-btn" onClick={onLeave} aria-label="Leave"><ArrowLeft className="h-5 w-5" /></button>
+      {/* ── Header ── */}
+      <header className="flex items-center justify-between px-4 pt-4 pb-1">
+        {view === "chat" ? (
+          // In chat: back arrow returns to GAME VIEW (not leaving the room)
+          <button className="icon-btn" onClick={() => setView("game")} aria-label="Back to game">
+            <ArrowLeft className="h-5 w-5" />
+          </button>
+        ) : (
+          // In game: back arrow LEAVES the room
+          <button className="icon-btn" onClick={onLeave} aria-label="Leave room">
+            <ArrowLeft className="h-5 w-5" />
+          </button>
+        )}
         <div className="text-center">
           <div className="font-display text-lg tracking-widest text-brand">
             {room.mode === "mix" ? "MIX IT UP" : room.mode ? CATEGORY_LABEL[room.mode as keyof typeof CATEGORY_LABEL] : "ONLINE"}
@@ -448,28 +375,42 @@ function ActiveRoom({
           aria-label="Toggle chat"
         >
           💬
-          {unread > 0 && (
+          {unreadCount > 0 && (
             <span className="absolute -top-1 -right-1 h-4 w-4 rounded-full bg-brand text-[9px] font-bold flex items-center justify-center">
-              {unread > 9 ? "9+" : unread}
+              {unreadCount > 9 ? "9+" : unreadCount}
             </span>
           )}
         </button>
       </header>
 
-      {/* Turn indicator */}
+      {/* ── Presence bar ── */}
+      <div className="flex items-center justify-center gap-4 pb-1 text-[11px] text-muted-foreground">
+        <span className="flex items-center gap-1.5">
+          <PresenceDot online={myOnline} />
+          <span>{myName} <span className="opacity-50">(you)</span></span>
+        </span>
+        <span className="opacity-30">·</span>
+        <span className="flex items-center gap-1.5">
+          <PresenceDot online={otherOnline} />
+          <span>{otherName} <span className={otherOnline ? "text-green-400" : "opacity-60"}>{otherOnline ? "online" : "offline"}</span></span>
+        </span>
+      </div>
+
+      {/* ── Turn indicator ── */}
       <div className="pb-1 text-center text-xs font-semibold tracking-[0.3em] text-muted-foreground">
         {currentPlayerName?.toUpperCase()}&apos;S TURN
         {isMyTurn && <span className="ml-2 text-brand">· YOU</span>}
       </div>
 
       <AnimatePresence mode="wait">
-        {/* ── GAME VIEW ── */}
+        {/* ════ GAME VIEW ════ */}
         {view === "game" && (
           <motion.div key="game" className="flex flex-1 flex-col" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
             <main className="flex flex-1 flex-col items-center justify-center gap-6 px-4 pb-32">
               <div className="flex min-h-[320px] w-full items-center justify-center">
                 {currentCard && room.revealed ? (
-                  <motion.div key={currentCard.id} className="glass w-[min(65vw,260px)] rounded-2xl border border-border flex flex-col p-6 shadow-card"
+                  <motion.div key={currentCard.id}
+                    className="glass w-[min(65vw,260px)] rounded-2xl border border-border flex flex-col p-6 shadow-card"
                     style={{ aspectRatio: "5/7" }}
                     initial={{ y: -40, opacity: 0, scale: 0.9 }} animate={{ y: 0, opacity: 1, scale: 1 }}
                     transition={{ type: "spring", damping: 20 }}>
@@ -508,8 +449,6 @@ function ActiveRoom({
                   </motion.div>
                 )}
               </div>
-
-              {/* Counters */}
               <div className="flex items-center gap-8 text-sm">
                 <div className="text-center">
                   <div className="font-display text-2xl text-brand">{room.remaining.length}</div>
@@ -522,8 +461,6 @@ function ActiveRoom({
                 </div>
               </div>
             </main>
-
-            {/* Bottom controls */}
             <div className="fixed inset-x-0 bottom-0 flex flex-col items-center gap-3 px-6 pb-8 pt-4">
               <AnimatePresence mode="wait">
                 {!room.current_card && isHost && (
@@ -569,7 +506,7 @@ function ActiveRoom({
           </motion.div>
         )}
 
-        {/* ── CHAT VIEW ── */}
+        {/* ════ CHAT VIEW ════ */}
         {view === "chat" && (
           <motion.div key="chat" className="flex flex-1 flex-col" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
             <div className="flex-1 overflow-y-auto px-4 py-2 space-y-3 pb-24">
@@ -578,14 +515,27 @@ function ActiveRoom({
               )}
               {room.chat.map((msg) => {
                 const isMine = msg.from === myName;
+                // A message is "seen" if the OTHER person has it in their seen_by
+                // For sender (isMine): seen = recipient's seen_by contains this id
+                // We approximate: if the other person's presence is online & seenBy includes it → Seen, else → Sent
+                const isSeen = seenBy.includes(msg.id);
+                const isLastMine = isMine && room.chat.filter((m) => m.from === myName).at(-1)?.id === msg.id;
                 return (
                   <div key={msg.id} className={`flex flex-col ${isMine ? "items-end" : "items-start"}`}>
-                    <span className="mb-1 text-[10px] text-muted-foreground">{msg.from}</span>
-                    <div className={`max-w-[80%] rounded-2xl px-4 py-3 text-sm leading-snug ${
-                      isMine ? "bg-brand text-white rounded-br-sm" : "glass rounded-bl-sm"
-                    }`}>
+                    {!isMine && <span className="mb-1 text-[10px] text-muted-foreground">{msg.from}</span>}
+                    <div className={`max-w-[80%] rounded-2xl px-4 py-3 text-sm leading-snug ${isMine ? "bg-brand text-white rounded-br-sm" : "glass rounded-bl-sm"}`}>
                       {msg.text}
                     </div>
+                    {/* Receipt — only show on the last sent message */}
+                    {isMine && isLastMine && (
+                      <span className="mt-0.5 text-[10px] text-muted-foreground flex items-center gap-1">
+                        {isSeen ? (
+                          <><span className="text-brand">✓✓</span> Seen</>
+                        ) : (
+                          <><span>✓</span> Sent</>
+                        )}
+                      </span>
+                    )}
                   </div>
                 );
               })}
@@ -609,41 +559,29 @@ function ActiveRoom({
   );
 }
 
-// ── Root component ────────────────────────────────────────────────────────────
-
+// ── Root ──────────────────────────────────────────────────────────────────────
 export function OnlineRoom({ onBack }: { onBack: () => void }) {
-  const [phase, setPhase] = useState<RoomPhase>("lobby");
+  const [phase, setPhase]   = useState<RoomPhase>("lobby");
   const [myName, setMyName] = useState("");
   const [isHost, setIsHost] = useState(false);
-  const [room, setRoom] = useState<RoomRow | null>(null);
+  const [room, setRoom]     = useState<RoomRow | null>(null);
 
   const handleCreateRoom = async (name: string) => {
     const code = genCode();
     const { data, error } = await supabase.from("rooms").insert({
-      code,
-      host_name: name,
-      guest_name: null,
-      mode: null,
-      remaining: [],
-      current_card: null,
-      revealed: false,
-      history: [],
-      chat: [],
-      turn: 0,
+      code, host_name: name, guest_name: null, mode: null,
+      remaining: [], current_card: null, revealed: false,
+      history: [], chat: [], turn: 0,
+      seen_by: [], presence: { host: null, guest: null },
     }).select().single();
     if (error || !data) return;
-    setMyName(name);
-    setIsHost(true);
-    setRoom(data as RoomRow);
-    setPhase("waiting");
+    setMyName(name); setIsHost(true); setRoom(data as RoomRow); setPhase("waiting");
   };
 
   const handleJoinRoom = async (code: string, name: string) => {
     const updated = await updateRoom(code, { guest_name: name });
     if (!updated) return;
-    setMyName(name);
-    setIsHost(false);
-    setRoom(updated);
+    setMyName(name); setIsHost(false); setRoom(updated);
     setPhase(updated.mode ? "playing" : "mode-select");
   };
 
@@ -658,36 +596,26 @@ export function OnlineRoom({ onBack }: { onBack: () => void }) {
     const ids = shuffle(eligibleOnlineIds(mode, used));
     const updated = await updateRoom(room.code, { mode, remaining: ids });
     if (!updated) return;
-    setRoom(updated);
-    setPhase("playing");
+    setRoom(updated); setPhase("playing");
   };
 
   const handleRoomUpdate = useCallback((updated: RoomRow) => {
     setRoom(updated);
-    if (updated.mode && phase === "mode-select" && !isHost) {
-      setPhase("playing");
-    }
-  }, [phase, isHost]);
+  }, []);
 
   const handleLeave = () => {
-    setPhase("lobby");
-    setRoom(null);
-    setMyName("");
-    setIsHost(false);
+    setPhase("lobby"); setRoom(null); setMyName(""); setIsHost(false);
   };
 
-  if (phase === "lobby") return <Lobby onCreateRoom={handleCreateRoom} onJoinRoom={handleJoinRoom} onBack={onBack} />;
-
+  if (phase === "lobby")
+    return <Lobby onCreateRoom={handleCreateRoom} onJoinRoom={handleJoinRoom} onBack={onBack} />;
   if (phase === "waiting" && room)
     return <WaitingRoom roomCode={room.code} hostName={room.host_name} onBack={handleLeave} onGuestJoined={handleGuestJoined} />;
-
   if (phase === "mode-select" && room) {
     if (isHost) return <OnlineModeSelect onPick={handlePickMode} />;
     return <GuestWaitingForMode roomCode={room.code} onRoomUpdate={handleRoomUpdate} />;
   }
-
   if (phase === "playing" && room)
     return <ActiveRoom initialRoom={room} myName={myName} isHost={isHost} onLeave={handleLeave} />;
-
   return null;
 }
