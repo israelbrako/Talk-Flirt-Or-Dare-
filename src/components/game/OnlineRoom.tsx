@@ -13,8 +13,8 @@ import { shuffle, CARD_MAP, CATEGORY_LABEL } from "@/game/engine";
 import { CARDS } from "@/data/cards";
 import type { GameMode } from "@/game/types";
 
-const PRESENCE_INTERVAL = 8000;
-const OFFLINE_THRESHOLD = 20000;
+const PRESENCE_INTERVAL = 4000;   // heartbeat every 4 s
+const OFFLINE_THRESHOLD = 12000;  // offline after 12 s no heartbeat
 
 function genCode(): string {
   const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -601,6 +601,8 @@ export function OnlineRoom({ onBack }: { onBack: () => void }) {
 
   const handleRoomUpdate = useCallback((updated: RoomRow) => {
     setRoom(updated);
+    // Guest advances to playing when host picks a mode
+    if (updated.mode) setPhase("playing");
   }, []);
 
   const handleLeave = () => {
