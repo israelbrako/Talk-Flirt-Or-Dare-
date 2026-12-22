@@ -15,6 +15,7 @@ import type { GameMode } from "@/game/types";
 
 const PRESENCE_INTERVAL = 4000;   // heartbeat every 4 s
 const OFFLINE_THRESHOLD = 12000;  // offline after 12 s no heartbeat
+const SESSION_KEY = "tfd-online-session"; // for rejoin on refresh
 
 function genCode(): string {
   const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -248,11 +249,23 @@ function ActiveRoom({ initialRoom, myName, isHost, onLeave }: {
   const chatEndRef            = useRef<HTMLDivElement>(null);
   const roomRef               = useRef(room);
   useEffect(() => { roomRef.current = room; }, [room]);
+  const typingTimerRef        = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const myRole: "host" | "guest"    = isHost ? "host" : "guest";
   const otherRole: "host" | "guest" = isHost ? "guest" : "host";
 
-  // ── Realtime + 2-second polling fallback ──────────────────────────────────
+  // ── Trap Escape key — prevent browser from collapsing the page ──────────
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        // In chat: go back to game. In game: do nothing (don't leave).
+        if (view === "chat") setView("game");
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [view]);
   useEffect(() => {
     const ch = supabase.channel("play-" + room.code)
       .on("postgres_changes", { event: "UPDATE", schema: "public", table: "rooms", filter: "code=eq." + room.code },
@@ -297,6 +310,21 @@ function ActiveRoom({ initialRoom, myName, isHost, onLeave }: {
     if (view === "chat") chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [room.chat.length, view]);
 
+  // ── Typing indicator — update DB when user types, clear after 3s ─────────
+  const handleChatInputChange = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
+    setChatInput(e.target.value);
+    // Set typing timestamp
+    const cur = roomRef.current;
+    const typing = { host: cur.typing?.host ?? null, guest: cur.typing?.guest ?? null, [myRole]: Date.now() };
+    await updateRoom(cur.code, { typing });
+    // Clear typing after 3 seconds of inactivity
+    if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
+    typingTimerRef.current = setTimeout(async () => {
+      const c = roomRef.current;
+      await updateRoom(c.code, { typing: { host: c.typing?.host ?? null, guest: c.typing?.guest ?? null, [myRole]: null } });
+    }, 3000);
+  }, [myRole]);
+
   // ── Game actions ──────────────────────────────────────────────────────────
   const handleDraw = useCallback(async () => {
     if (!isHost || room.current_card || !room.remaining.length) return;
@@ -305,9 +333,9 @@ function ActiveRoom({ initialRoom, myName, isHost, onLeave }: {
   }, [isHost, room]);
 
   const handleReveal = useCallback(async () => {
-    if (!isHost || !room.current_card || room.revealed) return;
+    if (!room.current_card || room.revealed) return;
     await updateRoom(room.code, { revealed: true });
-  }, [isHost, room]);
+  }, [room]);
 
   const handleResolve = useCallback(async (status: "done" | "passed") => {
     if (!isHost || !room.current_card) return;
@@ -426,13 +454,11 @@ function ActiveRoom({ initialRoom, myName, isHost, onLeave }: {
                   <motion.div key="hidden"
                     className="glass flex w-[min(65vw,260px)] cursor-pointer flex-col items-center justify-center rounded-2xl border border-border shadow-card"
                     style={{ aspectRatio: "5/7" }}
-                    onClick={isHost ? handleReveal : undefined}
+                    onClick={handleReveal}
                     initial={{ opacity: 0, scale: 0.9 }} animate={{ opacity: 1, scale: 1 }}
-                    whileHover={isHost ? { y: -6 } : {}}>
+                    whileHover={{ y: -6 }}>
                     <div className="font-display text-2xl text-brand">?</div>
-                    <p className="mt-2 text-xs text-muted-foreground">
-                      {isHost ? "Tap to reveal" : "Waiting for reveal…"}
-                    </p>
+                    <p className="mt-2 text-xs text-muted-foreground">Tap to reveal</p>
                   </motion.div>
                 ) : (
                   <motion.div key="deck"
@@ -478,14 +504,9 @@ function ActiveRoom({ initialRoom, myName, isHost, onLeave }: {
                     Waiting for {room.host_name} to draw…
                   </motion.p>
                 )}
-                {room.current_card && !room.revealed && isHost && (
+                {room.current_card && !room.revealed && (
                   <motion.p key="reveal-hint" className="text-center text-xs text-muted-foreground" initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
                     Tap the card to reveal
-                  </motion.p>
-                )}
-                {room.current_card && !room.revealed && !isHost && (
-                  <motion.p key="wait-reveal" className="text-center text-xs text-muted-foreground" initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
-                    Waiting for {room.host_name} to reveal…
                   </motion.p>
                 )}
                 {room.current_card && room.revealed && isHost && (
@@ -541,10 +562,20 @@ function ActiveRoom({ initialRoom, myName, isHost, onLeave }: {
               })}
               <div ref={chatEndRef} />
             </div>
+            {/* Typing indicator */}
+            {(() => {
+              const t = room.typing ?? { host: null, guest: null };
+              const otherTyping = t[otherRole] && (Date.now() - (t[otherRole] as number)) < 4000;
+              return otherTyping ? (
+                <div className="px-4 pb-1 text-[11px] text-muted-foreground italic">
+                  {otherName} is typing…
+                </div>
+              ) : null;
+            })()}
             <form onSubmit={handleSendChat}
               className="fixed inset-x-0 bottom-0 flex gap-2 px-4 pb-6 pt-3 backdrop-blur-md"
               style={{ background: "linear-gradient(to top, var(--background) 60%, transparent)" }}>
-              <input value={chatInput} onChange={(e) => setChatInput(e.target.value)}
+              <input value={chatInput} onChange={handleChatInputChange}
                 placeholder="Say something…" maxLength={300}
                 className="flex-1 rounded-2xl border border-input bg-foreground/5 px-4 py-3 text-sm outline-none focus:border-brand" />
               <button type="submit" disabled={!chatInput.trim()}
@@ -566,6 +597,27 @@ export function OnlineRoom({ onBack }: { onBack: () => void }) {
   const [isHost, setIsHost] = useState(false);
   const [room, setRoom]     = useState<RoomRow | null>(null);
 
+  // ── Auto-rejoin on mount if session exists ────────────────────────────────
+  useEffect(() => {
+    const saved = sessionStorage.getItem(SESSION_KEY);
+    if (!saved) return;
+    try {
+      const { code, name, host } = JSON.parse(saved) as { code: string; name: string; host: boolean };
+      fetchRoom(code).then((r) => {
+        if (!r) { sessionStorage.removeItem(SESSION_KEY); return; }
+        setMyName(name);
+        setIsHost(host);
+        setRoom(r);
+        setPhase(r.mode ? "playing" : host ? "mode-select" : "mode-select");
+      });
+    } catch { sessionStorage.removeItem(SESSION_KEY); }
+  }, []);
+
+  // Save session whenever we enter a room
+  const saveSession = (code: string, name: string, host: boolean) => {
+    sessionStorage.setItem(SESSION_KEY, JSON.stringify({ code, name, host }));
+  };
+
   const handleCreateRoom = async (name: string) => {
     const code = genCode();
     const { data, error } = await supabase.from("rooms").insert({
@@ -573,14 +625,17 @@ export function OnlineRoom({ onBack }: { onBack: () => void }) {
       remaining: [], current_card: null, revealed: false,
       history: [], chat: [], turn: 0,
       seen_by: [], presence: { host: null, guest: null },
+      typing: { host: null, guest: null },
     }).select().single();
     if (error || !data) return;
+    saveSession(code, name, true);
     setMyName(name); setIsHost(true); setRoom(data as RoomRow); setPhase("waiting");
   };
 
   const handleJoinRoom = async (code: string, name: string) => {
     const updated = await updateRoom(code, { guest_name: name });
     if (!updated) return;
+    saveSession(code, name, false);
     setMyName(name); setIsHost(false); setRoom(updated);
     setPhase(updated.mode ? "playing" : "mode-select");
   };
@@ -606,6 +661,7 @@ export function OnlineRoom({ onBack }: { onBack: () => void }) {
   }, []);
 
   const handleLeave = () => {
+    sessionStorage.removeItem(SESSION_KEY);
     setPhase("lobby"); setRoom(null); setMyName(""); setIsHost(false);
   };
 

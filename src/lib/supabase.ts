@@ -28,6 +28,8 @@ export interface RoomRow {
   seen_by: string[];
   // presence: { host: number | null, guest: number | null } — unix ms heartbeat
   presence: { host: number | null; guest: number | null };
+  // typing: { host: number | null, guest: number | null } — unix ms last keystroke
+  typing: { host: number | null; guest: number | null };
   created_at: string;
   updated_at: string;
 }
